@@ -24,6 +24,9 @@ services:
   celery:
     <<: *app
     mem_limit: 256m
+    # Сервер в РФ: основной адрес api.telegram.org недоступен, задаём рабочий IP Telegram вручную
+    extra_hosts:
+      - "api.telegram.org:149.154.167.220"
 
   celery-beat:
     <<: *app

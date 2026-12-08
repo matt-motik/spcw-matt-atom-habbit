@@ -223,6 +223,16 @@ cp .env.template .env
 |--------------------------------------|-------|
 | `image: ghcr.io/matt-motik/spcw-matt-atom-habbit:latest` | Образ собирает GitHub Actions, сервер его только скачивает |
 | Лимиты памяти: `db` 384m, `web` 384m, `celery` 256m, `celery-beat` 128m, `redis` 128m (`--maxmemory 64mb`), `nginx` 64m | Один сервис не может занять всю память сервера |
+| `celery`: `extra_hosts` с адресом `api.telegram.org` | Сервер в РФ, основной IP Telegram Bot API недоступен |
+
+**Telegram с сервера в РФ.** Часть адресов Telegram из российских сетей недоступна, и напоминания падают с `ConnectionError`. Поэтому в `docker-compose.prod.yml` для `celery` имя `api.telegram.org` привязано к адресу, который отвечает. Сертификат при этом проверяется как обычно. Проверить, какие адреса доступны:
+
+```bash
+curl -sS -m 10 -o /dev/null -w "%{http_code}\n" https://api.telegram.org/                                         # основной адрес
+curl -sS -m 10 -o /dev/null -w "%{http_code}\n" --resolve api.telegram.org:443:149.154.167.220 https://api.telegram.org/  # адрес из extra_hosts
+```
+
+Если перестанет отвечать и он, надёжный вариант — прокси за пределами РФ: его адрес указывается в `TELEGRAM_API_URL`, код менять не нужно.
 
 Порт Nginx на сервере — `NGINX_PORT=80` в `ENV_FILE`. Автоперезапуск: Docker включён в автозагрузку, у контейнеров `restart: unless-stopped`, после перезагрузки сервера всё поднимается само.
 
