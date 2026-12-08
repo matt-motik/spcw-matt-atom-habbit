@@ -1,0 +1,25 @@
+# Секреты и локальные данные не должны попасть в образ
+.env
+.env.*
+!.env.template
+staticfiles/
+
+# Окружение и кэши
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.txt
+
+# Служебное
+.git/
+.github/
+.gitignore
+.idea/
+.pre-commit-config.yaml
+Dockerfile
+docker-compose*.yml
+deploy/
+docs/

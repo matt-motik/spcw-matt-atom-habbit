@@ -1,0 +1,33 @@
+# Продакшен-дополнение к docker-compose.yml:
+# docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+x-app: &app
+  # Образ собирает GitHub Actions, сервер его только скачивает
+  image: ghcr.io/matt-motik/spcw-matt-atom-habbit:latest
+
+# Лимиты памяти рассчитаны на сервер с 2 ГБ
+services:
+  db:
+    mem_limit: 384m
+
+  redis:
+    command: redis-server --appendonly yes --maxmemory 64mb
+    mem_limit: 128m
+
+  migrate:
+    <<: *app
+
+  web:
+    <<: *app
+    mem_limit: 384m
+
+  celery:
+    <<: *app
+    mem_limit: 256m
+
+  celery-beat:
+    <<: *app
+    mem_limit: 128m
+
+  nginx:
+    mem_limit: 64m

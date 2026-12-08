@@ -3,7 +3,7 @@ Name                    Stmts   Miss  Cover
 config/__init__.py          2      0   100%
 config/celery.py            6      0   100%
 config/schema.py           10      0   100%
-config/settings.py         37      0   100%
+config/settings.py         38      0   100%
 config/tests.py            15      0   100%
 config/urls.py              4      0   100%
 habits/__init__.py          0      0   100%
@@ -29,4 +29,4 @@ users/tests.py             82      0   100%
 users/urls.py               4      0   100%
 users/views.py             23      0   100%
 -------------------------------------------
-TOTAL                     678      3    99%
+TOTAL                     679      3    99%

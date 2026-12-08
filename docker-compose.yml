@@ -1,0 +1,106 @@
+# Запуск всего проекта: docker compose up -d --build
+# API и документация: http://localhost:8080/api/docs/
+
+x-app: &app
+  build: .
+  image: atom-habits
+  env_file:
+    - .env
+  # Адреса сервисов внутри сети Docker. Переопределяют значения из .env,
+  # поэтому тот же .env подходит и для запуска без Docker
+  environment:
+    DB_HOST: db
+    DB_PORT: "5432"
+    CELERY_BROKER_URL: redis://redis:6379/0
+    CELERY_RESULT_BACKEND: redis://redis:6379/0
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: ${DB_NAME:?не задан DB_NAME}
+      POSTGRES_USER: ${DB_USER:?не задан DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?не задан DB_PASSWORD}
+    expose:
+      - "5432"
+    volumes:
+      # С версии 18 данные лежат в /var/lib/postgresql/<версия>/docker
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:8
+    command: redis-server --appendonly yes
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Одноразовый сервис: миграции и сбор статики до старта остальных
+  migrate:
+    <<: *app
+    command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput"
+    volumes:
+      - static_data:/app/staticfiles
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    <<: *app
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2
+    expose:
+      - "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  celery:
+    <<: *app
+    command: celery -A config worker -l info --concurrency 2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  celery-beat:
+    <<: *app
+    command: celery -A config beat -l info
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  # Единственный сервис с портом наружу: отдаёт статику и проксирует запросы в gunicorn
+  nginx:
+    image: nginx:1.30-alpine
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    volumes:
+      - ./deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - static_data:/static:ro
+    depends_on:
+      - web
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  static_data:
