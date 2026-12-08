@@ -21,12 +21,20 @@
 - **Документация API** (`drf-spectacular`): Swagger и Redoc, все эндпоинты описаны вручную с параметрами, ответами и ошибками
 - **Тесты** на все эндпоинты, валидаторы и задачи (`APITestCase`), Telegram подменяется моком, отчёт покрытия в `coverage.txt`
 - **Админ-панель** для пользователей, привычек и периодических задач
+- **Docker Compose**: Django на Gunicorn, PostgreSQL, Redis, Celery, celery-beat и Nginx запускаются одной командой
+- **Деплой на сервер**: все сервисы в Docker, Nginx в контейнере, лимиты памяти, автоперезапуск
+- **CI/CD на GitHub Actions**: линт → тесты → сборка образа → деплой по SSH, секреты в GitHub Secrets
 
 ## 📋 Содержание
 
 - [Технологии](#технологии)
 - [Установка](#установка)
 - [Конфигурация](#конфигурация)
+  - [Безопасность и секреты](#секреты)
+- [Деплой на сервер](#деплой)
+  - [Подготовка сервера](#подготовка-сервера)
+  - [CI/CD на GitHub Actions](#ci-cd)
+  - [Обслуживание сервера](#обслуживание)
 - [Использование](#использование)
 - [Разработка](#разработка)
   - [Структура проекта](#структура-проекта)
@@ -51,6 +59,10 @@
 | **Уведомления** | Telegram Bot API, requests |
 | **База данных** | PostgreSQL |
 | **Управление зависимостями** | uv |
+| **Контейнеризация** | Docker, Docker Compose |
+| **WSGI-сервер** | Gunicorn |
+| **Веб-сервер** | Nginx |
+| **CI/CD** | GitHub Actions, GitHub Container Registry |
 | **Линтинг** | Ruff |
 | **Типизация** | MyPy |
 | **Pre-commit** | pre-commit |
@@ -62,6 +74,52 @@
 ```bash
 git clone https://github.com/matt-motik/spcw-matt-atom-habbit.git
 cd spcw-matt-atom-habbit
+cp .env.template .env
+```
+
+Заполните `.env` (см. [Конфигурация](#конфигурация)), затем выберите способ запуска.
+
+### 🐳 Запуск через Docker Compose
+
+Нужны Docker и Docker Compose v2 (команда `docker compose`).
+
+```bash
+docker compose up -d --build
+```
+
+Одна команда собирает образ и запускает все части проекта. API и документация: http://localhost:8080/api/docs/
+
+| Сервис | Образ | Что делает | Доступ |
+|--------|-------|------------|--------|
+| `db` | `postgres:18` | База данных, данные в томе `postgres_data` | только внутри сети Docker (`expose`) |
+| `redis` | `redis:8` | Брокер Celery, данные в томе `redis_data` (AOF) | только внутри сети Docker (`expose`) |
+| `migrate` | `atom-habits` | Применяет миграции, собирает статику в том `static_data` и завершается | — |
+| `web` | `atom-habits` | Django на Gunicorn, 2 воркера | только внутри сети Docker (`expose`) |
+| `celery` | `atom-habits` | Celery worker, отправляет напоминания в Telegram | — |
+| `celery-beat` | `atom-habits` | Планировщик: раз в минуту ставит задачу напоминаний | — |
+| `nginx` | `nginx:1.30-alpine` | Раздаёт статику из `static_data`, остальное проксирует в `web` | http://localhost:8080/ (порт задаётся `NGINX_PORT`) |
+
+Порядок запуска задан через `depends_on` и healthcheck: `migrate` ждёт, пока PostgreSQL примет подключения, а `web`, `celery` и `celery-beat` стартуют только после успешных миграций и готовности Redis. Конфиг Nginx: [`deploy/nginx/default.conf`](deploy/nginx/default.conf).
+
+Хосты базы и Redis внутри Docker подставляет `docker-compose.yml` (`DB_HOST=db`, `CELERY_BROKER_URL=redis://redis:6379/0`), поэтому один и тот же `.env` подходит и для Docker, и для запуска без него. Пользователь и база PostgreSQL создаются из `DB_NAME`, `DB_USER`, `DB_PASSWORD` при первом запуске, когда том ещё пустой. Если позже изменить их в `.env`, на уже созданную базу это не повлияет.
+
+> ⚠️ Docker Compose подставляет переменные в значения `.env`, поэтому символ `$` в `SECRET_KEY` и паролях нужно либо не использовать, либо удваивать (`$$`).
+
+Команды:
+
+```bash
+docker compose ps -a                                   # состояние сервисов
+docker compose logs -f web celery celery-beat          # логи
+docker compose exec web python manage.py createsuperuser
+docker compose down                                    # остановить, данные в томах сохраняются
+docker compose down -v                                 # остановить и удалить тома вместе с данными
+```
+
+После изменения кода или зависимостей образ пересобирается: `docker compose up -d --build`.
+
+### 💻 Локальный запуск без Docker
+
+```bash
 uv sync --all-groups
 ```
 
@@ -126,6 +184,7 @@ cp .env.template .env
 | **TELEGRAM_API_URL** | Адрес Telegram Bot API | https://api.telegram.org |
 | **CELERY_BROKER_URL** | Адрес брокера Redis для Celery | redis://localhost:6379/0 |
 | **CELERY_RESULT_BACKEND** | Адрес Redis для хранения результатов задач | redis://localhost:6379/0 |
+| **NGINX_PORT** | Порт Nginx на хосте при запуске через Docker | 8080 |
 
 ### 🤖 Бот в Telegram
 
@@ -133,11 +192,198 @@ cp .env.template .env
 2. Каждый пользователь пишет боту `/start`: без этого бот не может писать первым.
 3. Свой chat ID пользователь узнаёт у [@userinfobot](https://t.me/userinfobot) или в ответе `https://api.telegram.org/bot<TOKEN>/getUpdates` (поле `message.chat.id`) и указывает его в `tg_chat_id` при регистрации или в профиле.
 
+<div id="секреты"></div>
+
+### 🔒 Безопасность и секреты
+
+- `.env` в `.gitignore` и `.dockerignore`: не попадает ни в репозиторий, ни в образ
+- наружу открыт только Nginx; PostgreSQL, Redis и Gunicorn доступны лишь внутри сети Docker (`expose`)
+- приложение в контейнере работает от непривилегированного пользователя `app`
+- на сервере `.env` собирается при каждом деплое из секрета GitHub `ENV_FILE` с правами `600` и вручную не правится (см. [CI/CD](#ci-cd))
+
+<div id="деплой"></div>
+
+## 🚀 Деплой на сервер
+
+Проект развёрнут на VPS (Ubuntu 26.04, 2 ядра, 2 ГБ памяти) и доступен по IP: Swagger — `http://<IP-сервера>/api/docs/`, админка — `http://<IP-сервера>/admin/`.
+
+```text
+Интернет ──► UFW (22, 80, 443) ──► nginx (контейнер) :80
+                                    ├── /static/ ──► том static_data
+                                    └── /        ──► web (Gunicorn, 2 воркера)
+                                                      ├── db (PostgreSQL)
+                                                      ├── redis
+                                                      ├── celery
+                                                      └── celery-beat
+```
+
+Все сервисы, включая Nginx, работают в Docker. На сервере используется тот же `docker-compose.yml`, что и локально, с дополнением `docker-compose.prod.yml`:
+
+| Что меняет `docker-compose.prod.yml` | Зачем |
+|--------------------------------------|-------|
+| `image: ghcr.io/matt-motik/spcw-matt-atom-habbit:latest` | Образ собирает GitHub Actions, сервер его только скачивает |
+| Лимиты памяти: `db` 384m, `web` 384m, `celery` 256m, `celery-beat` 128m, `redis` 128m (`--maxmemory 64mb`), `nginx` 64m | Один сервис не может занять всю память сервера |
+
+Порт Nginx на сервере — `NGINX_PORT=80` в `ENV_FILE`. Автоперезапуск: Docker включён в автозагрузку, у контейнеров `restart: unless-stopped`, после перезагрузки сервера всё поднимается само.
+
+<div id="подготовка-сервера"></div>
+
+### 🖥️ Подготовка сервера
+
+Нужен сервер с Ubuntu, пользователь с `sudo` и вход по SSH-ключу. Ниже пользователь — `matt`, проект — `/opt/atom-habits`.
+
+**1. SSH и фаервол.** Вход только по ключу, открыты только SSH, HTTP и HTTPS:
+
+```bash
+ssh-copy-id <пользователь>@<IP-сервера>               # локально: свой ключ на сервер
+```
+
+На сервере в `/etc/ssh/sshd_config` (или файле в `/etc/ssh/sshd_config.d/`) выставить `PasswordAuthentication no`, затем:
+
+```bash
+sudo systemctl reload ssh
+sudo apt update && sudo apt upgrade -y
+sudo ufw allow 22/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw enable
+```
+
+**2. Docker и Compose:**
+
+```bash
+sudo apt install -y docker.io docker-compose-v2 docker-buildx
+sudo usermod -aG docker matt                           # docker без sudo, нужен и для деплоя из CI
+```
+
+Перезайти по SSH, чтобы группа применилась, и проверить:
+
+```bash
+docker compose version && systemctl is-enabled docker
+```
+
+Порт 80 должен быть свободен: если на хосте стоит Nginx или Apache, их нужно остановить (`sudo systemctl disable --now nginx`).
+
+**3. Каталог проекта:**
+
+```bash
+sudo mkdir /opt/atom-habits && sudo chown matt:matt /opt/atom-habits
+git clone https://github.com/matt-motik/spcw-matt-atom-habbit.git /opt/atom-habits
+```
+
+**4. Ключ для CI.** Отдельная пара ключей только для GitHub Actions, создаётся локально:
+
+```bash
+ssh-keygen -t ed25519 -C "github-actions-atom-habits" -f ~/.ssh/atom_habits_deploy -N ""
+ssh-copy-id -i ~/.ssh/atom_habits_deploy.pub matt@<IP-сервера>
+ssh -i ~/.ssh/atom_habits_deploy -o IdentitiesOnly=yes matt@<IP-сервера> 'echo ok'
+```
+
+Приватная часть (`cat ~/.ssh/atom_habits_deploy`, целиком со строками `BEGIN` и `END`) кладётся в секрет `SSH_PRIVATE_KEY`.
+
+**5. Секреты GitHub.** Settings → Secrets and variables → Actions → **New repository secret** (или `gh secret set <ИМЯ>`):
+
+| Секрет | Значение |
+|--------|----------|
+| `SSH_HOST` | IP сервера |
+| `SSH_USER` | `matt` |
+| `SSH_PRIVATE_KEY` | приватный ключ из пункта 4 |
+| `ENV_FILE` | содержимое прод-`.env` целиком |
+
+`ENV_FILE` заполняется по [`.env.template`](.env.template) с отличиями для сервера:
+
+```text
+SECRET_KEY=<новый ключ>
+DEBUG=False
+ALLOWED_HOSTS=<IP-сервера>
+CSRF_TRUSTED_ORIGINS=http://<IP-сервера>
+DB_PASSWORD=<новый пароль>
+TELEGRAM_BOT_TOKEN=<токен бота>
+NGINX_PORT=80
+```
+
+Сгенерировать ключ и пароль без символа `$`:
+
+```bash
+openssl rand -hex 32
+openssl rand -hex 24
+```
+
+`DB_PASSWORD` задаётся один раз: PostgreSQL создаёт пользователя при первом запуске, пока том пустой. Если потом поменять пароль в секрете, приложение перестанет подключаться к базе.
+
+**6. Первый деплой.** Actions → **CI/CD** → **Run workflow** → ветка → **Run workflow**. После успешного запуска проверить:
+
+```bash
+curl -I http://<IP-сервера>/api/docs/                          # 200
+curl -I http://<IP-сервера>/static/admin/css/base.css         # 200, text/css
+```
+
+<div id="ci-cd"></div>
+
+### 🔄 CI/CD на GitHub Actions
+
+Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Каждый этап запускается, только если предыдущий прошёл:
+
+| Этап | Что делает |
+|------|------------|
+| `lint` | `ruff check`, `ruff format --check`, `mypy` |
+| `test` | Поднимает PostgreSQL 18, проверяет, что миграции не забыты (`makemigrations --check`), запускает тесты. Запросы к Telegram подменены моками, Redis не нужен |
+| `build` | Собирает Docker-образ. При релизе публикует его в `ghcr.io/matt-motik/spcw-matt-atom-habbit` с тегами `latest` и SHA коммита |
+| `deploy` | По SSH на сервере: переключает `/opt/atom-habits` на коммит, собирает `.env` из `ENV_FILE`, скачивает образ, перезапускает сервисы, удаляет старые образы |
+
+| Событие | lint | test | build | публикация образа | deploy |
+|---------|:----:|:----:|:-----:|:-----------------:|:------:|
+| push в любую ветку, PR в `develop` и `main` | ✅ | ✅ | ✅ | — | — |
+| push в `develop` или `main` (мерж PR) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ручной запуск (**Run workflow**) | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+- Деплой идёт после мержа в `develop` и в `main`: в учебном проекте сервер один, и рабочая ветка `develop` сразу проверяется на нём.
+- Ручной запуск нужен, чтобы проверить деплой из своей ветки до PR. Кнопка **Run workflow** видна, только когда workflow есть в ветке по умолчанию.
+- Деплои не идут параллельно (`concurrency`), следующий ждёт окончания предыдущего.
+- Для входа в GHCR используется встроенный `GITHUB_TOKEN`, отдельный секрет не нужен. На сервере после `pull` выполняется `docker logout`.
+- Миграции и `collectstatic` выполняет сервис `migrate` при каждом деплое.
+
+<div id="обслуживание"></div>
+
+### 🛠️ Обслуживание сервера
+
+На сервере в `/opt/atom-habits` удобно один раз указать оба compose-файла, тогда команды короче:
+
+```bash
+cd /opt/atom-habits
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+```
+
+```bash
+docker compose ps -a                                   # состояние сервисов
+docker compose logs -f web celery celery-beat          # логи
+docker stats --no-stream                               # память по контейнерам
+docker compose restart web                             # перезапуск одного сервиса
+docker compose exec web python manage.py createsuperuser
+docker compose exec db pg_dump -U <DB_USER> <DB_NAME> > backup.sql  # бэкап базы
+```
+
+Полностью убрать проект с сервера (порт 80 освобождается):
+
+```bash
+docker compose down -v --rmi all                       # контейнеры, тома с базой и образы
+```
+
 <div id="использование"></div>
 
 ## 💻 Использование
 
 ### Запуск программы
+
+Через Docker (все сервисы сразу, см. [Установка](#установка)):
+
+```bash
+docker compose up -d --build
+```
+
+API доступно по адресу http://localhost:8080/
+
+Без Docker:
 
 ```bash
 uv run python manage.py runserver
@@ -304,6 +550,9 @@ spcw-matt-atom-habbit/
 │   ├── tests.py
 │   ├── urls.py
 │   └── wsgi.py
+├── deploy/
+│   └── nginx/
+│       └── default.conf
 ├── docs/
 │   └── api/
 ├── habits/
@@ -338,6 +587,9 @@ spcw-matt-atom-habbit/
 │   ├── urls.py
 │   └── views.py
 ├── coverage.txt
+├── docker-compose.prod.yml
+├── docker-compose.yml
+├── Dockerfile
 ├── manage.py
 ├── pyproject.toml
 ├── README.md
@@ -393,7 +645,7 @@ uv run python readme_gen.py
 ### 📊 Результаты тестов
 
 ```
-Ran 54 tests in 15.620s
+Ran 54 tests in 15.387s
 OK
 ```
 
@@ -405,7 +657,7 @@ Name                    Stmts   Miss  Cover
 config/__init__.py          2      0   100%
 config/celery.py            6      0   100%
 config/schema.py           10      0   100%
-config/settings.py         37      0   100%
+config/settings.py         38      0   100%
 config/tests.py            15      0   100%
 config/urls.py              4      0   100%
 habits/__init__.py          0      0   100%
@@ -431,7 +683,7 @@ users/tests.py             82      0   100%
 users/urls.py               4      0   100%
 users/views.py             23      0   100%
 -------------------------------------------
-TOTAL                     678      3    99%
+TOTAL                     679      3    99%
 ```
 
 > 📄 Отчёт покрытия также сохранён в [`coverage.txt`](coverage.txt)
@@ -550,6 +802,9 @@ uv run pre-commit run --all-files
 - [x] Периодическая задача напоминаний с учётом периодичности
 - [x] Тесты эндпоинтов, валидаторов и задач, покрытие 80%+
 - [x] README и документация
+- [x] Docker Compose: Django на Gunicorn, PostgreSQL, Redis, Celery, celery-beat, Nginx
+- [x] CI/CD на GitHub Actions: линт, тесты, сборка образа, деплой по SSH
+- [x] Деплой на VPS, инструкции в README
 
 <div id="команда-проекта"></div>
 
