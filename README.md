@@ -22,7 +22,7 @@
 - **Тесты** на все эндпоинты, валидаторы и задачи (`APITestCase`), Telegram подменяется моком, отчёт покрытия в `coverage.txt`
 - **Админ-панель** для пользователей, привычек и периодических задач
 - **Docker Compose**: Django на Gunicorn, PostgreSQL, Redis, Celery, celery-beat и Nginx запускаются одной командой
-- **Деплой на сервер**: все сервисы в Docker, Nginx в контейнере, лимиты памяти, автоперезапуск
+- **Деплой на сервер**: все сервисы в Docker, Nginx в контейнере за общим Traefik, лимиты памяти, автоперезапуск
 - **CI/CD на GitHub Actions**: линт → тесты → сборка образа → деплой по SSH, секреты в GitHub Secrets
 
 ## 📋 Содержание
@@ -185,6 +185,7 @@ cp .env.template .env
 | **CELERY_BROKER_URL** | Адрес брокера Redis для Celery | redis://localhost:6379/0 |
 | **CELERY_RESULT_BACKEND** | Адрес Redis для хранения результатов задач | redis://localhost:6379/0 |
 | **NGINX_PORT** | Порт Nginx на хосте при запуске через Docker | 8080 |
+| **APP_HOST** | Только на сервере: домен проекта для маршрута Traefik | - |
 
 ### 🤖 Бот в Telegram
 
@@ -205,10 +206,16 @@ cp .env.template .env
 
 ## 🚀 Деплой на сервер
 
-Проект развёрнут на VPS (Ubuntu 26.04, 2 ядра, 2 ГБ памяти) и доступен по IP: Swagger — `http://<IP-сервера>/api/docs/`, админка — `http://<IP-сервера>/admin/`.
+Проект развёрнут на VPS (Ubuntu 26.04, 2 ядра, 2 ГБ памяти) рядом с другими проектами:
+
+- Swagger — http://habits.153.51.160.144.sslip.io/api/docs/, админка — http://habits.153.51.160.144.sslip.io/admin/
+- по IP без домена тоже открывается этот проект: `http://<IP-сервера>/api/docs/`
 
 ```text
-Интернет ──► UFW (22, 80, 443) ──► nginx (контейнер) :80
+Интернет ──► UFW (22, 80, 443) ──► Traefik :80 (vps-edge)
+                                    │  Host: habits.<IP>.sslip.io или любой неизвестный хост
+                                    ▼
+                                   nginx (контейнер, сеть proxy)
                                     ├── /static/ ──► том static_data
                                     └── /        ──► web (Gunicorn, 2 воркера)
                                                       ├── db (PostgreSQL)
@@ -217,13 +224,14 @@ cp .env.template .env
                                                       └── celery-beat
 ```
 
-Все сервисы, включая Nginx, работают в Docker. На сервере используется тот же `docker-compose.yml`, что и локально, с дополнением `docker-compose.prod.yml`:
+Порт 80 сервера занимает общий [Traefik](https://github.com/matt-motik/vps-edge): он принимает весь HTTP-трафик и по имени хоста отправляет запрос в нужный проект. Сам проект портов на хосте не открывает, его `nginx` подключён к сети Docker `proxy`. Все сервисы, включая Nginx, работают в Docker. На сервере используется тот же `docker-compose.yml`, что и локально, с дополнением `docker-compose.prod.yml`:
 
 | Что меняет `docker-compose.prod.yml` | Зачем |
 |--------------------------------------|-------|
 | `image: ghcr.io/matt-motik/spcw-matt-atom-habbit:latest` | Образ собирает GitHub Actions, сервер его только скачивает |
 | Лимиты памяти: `db` 384m, `web` 384m, `celery` 256m, `celery-beat` 128m, `redis` 128m (`--maxmemory 64mb`), `nginx` 64m | Один сервис не может занять всю память сервера |
 | `celery`: `extra_hosts` с адресом `api.telegram.org` | Сервер в РФ, основной IP Telegram Bot API недоступен |
+| `nginx`: `ports: !reset []`, сеть `proxy`, лейблы Traefik | Порт 80 у Traefik; маршрут `Host(APP_HOST)` и маршрут по умолчанию с приоритетом 1 для запросов по IP |
 
 **Telegram с сервера в РФ.** Часть адресов Telegram из российских сетей недоступна, и напоминания падают с `ConnectionError`. Поэтому в `docker-compose.prod.yml` для `celery` имя `api.telegram.org` привязано к адресу, который отвечает. Сертификат при этом проверяется как обычно. Проверить, какие адреса доступны:
 
@@ -234,7 +242,7 @@ curl -sS -m 10 -o /dev/null -w "%{http_code}\n" --resolve api.telegram.org:443:1
 
 Если перестанет отвечать и он, надёжный вариант — прокси за пределами РФ: его адрес указывается в `TELEGRAM_API_URL`, код менять не нужно.
 
-Порт Nginx на сервере — `NGINX_PORT=80` в `ENV_FILE`. Автоперезапуск: Docker включён в автозагрузку, у контейнеров `restart: unless-stopped`, после перезагрузки сервера всё поднимается само.
+Автоперезапуск: Docker включён в автозагрузку, у контейнеров `restart: unless-stopped`, после перезагрузки сервера всё поднимается само.
 
 <div id="подготовка-сервера"></div>
 
@@ -272,7 +280,7 @@ sudo usermod -aG docker matt                           # docker без sudo, н�
 docker compose version && systemctl is-enabled docker
 ```
 
-Порт 80 должен быть свободен: если на хосте стоит Nginx или Apache, их нужно остановить (`sudo systemctl disable --now nginx`).
+**Traefik.** Входная точка сервера ставится один раз на все проекты, инструкция — в репозитории [vps-edge](https://github.com/matt-motik/vps-edge). Он создаёт сеть `proxy`, поэтому запускается до первого деплоя проекта.
 
 **3. Каталог проекта:**
 
@@ -305,11 +313,11 @@ ssh -i ~/.ssh/atom_habits_deploy -o IdentitiesOnly=yes matt@<IP-сервера> 
 ```text
 SECRET_KEY=<новый ключ>
 DEBUG=False
-ALLOWED_HOSTS=<IP-сервера>
-CSRF_TRUSTED_ORIGINS=http://<IP-сервера>
+ALLOWED_HOSTS=<IP-сервера>,habits.<IP-сервера>.sslip.io
+CSRF_TRUSTED_ORIGINS=http://<IP-сервера>,http://habits.<IP-сервера>.sslip.io
 DB_PASSWORD=<новый пароль>
 TELEGRAM_BOT_TOKEN=<токен бота>
-NGINX_PORT=80
+APP_HOST=habits.<IP-сервера>.sslip.io
 ```
 
 Сгенерировать ключ и пароль без символа `$`:
@@ -324,8 +332,9 @@ openssl rand -hex 24
 **6. Первый деплой.** Actions → **CI/CD** → **Run workflow** → ветка → **Run workflow**. После успешного запуска проверить:
 
 ```bash
-curl -I http://<IP-сервера>/api/docs/                          # 200
-curl -I http://<IP-сервера>/static/admin/css/base.css         # 200, text/css
+curl -I http://habits.<IP-сервера>.sslip.io/api/docs/                   # 200
+curl -I http://habits.<IP-сервера>.sslip.io/static/admin/css/base.css  # 200, text/css
+curl -I http://<IP-сервера>/api/docs/                                  # 200, маршрут по умолчанию
 ```
 
 <div id="ci-cd"></div>
@@ -373,7 +382,7 @@ docker compose exec web python manage.py createsuperuser
 docker compose exec db pg_dump -U <DB_USER> <DB_NAME> > backup.sql  # бэкап базы
 ```
 
-Полностью убрать проект с сервера (порт 80 освобождается):
+Полностью убрать проект с сервера (Traefik и другие проекты продолжают работать):
 
 ```bash
 docker compose down -v --rmi all                       # контейнеры, тома с базой и образы

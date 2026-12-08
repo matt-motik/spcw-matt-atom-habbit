@@ -34,3 +34,21 @@ services:
 
   nginx:
     mem_limit: 64m
+    # Порт наружу не публикуется: запросы приходят от Traefik (репозиторий vps-edge) через сеть proxy
+    ports: !reset []
+    networks:
+      - default
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.atom-habits.rule=Host(`${APP_HOST:?не задан APP_HOST}`)
+      - traefik.http.routers.atom-habits.entrypoints=web
+      # Запросы по IP без домена тоже идут сюда, с самым низким приоритетом
+      - traefik.http.routers.atom-habits-default.rule=PathPrefix(`/`)
+      - traefik.http.routers.atom-habits-default.priority=1
+      - traefik.http.routers.atom-habits-default.entrypoints=web
+      - traefik.http.services.atom-habits.loadbalancer.server.port=80
+
+networks:
+  proxy:
+    external: true
